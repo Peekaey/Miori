@@ -1,0 +1,93 @@
+name: Dependabot Auto-Merge
+
+on:
+  workflow_run:
+    workflows: [ "CI/CD" ]
+    types: [ completed ]
+
+permissions: {}
+
+jobs:
+  auto-merge:
+    name: Auto-merge Dependabot PR
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      startsWith(github.event.workflow_run.head_branch, 'dependabot/')
+    permissions:
+      pull-requests: write
+      contents: write
+
+    steps:
+      - name: Locate and validate Dependabot PR
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          PR_JSON="$(gh pr list \
+            --repo "$GH_REPO" \
+            --state open \
+            --head "$HEAD_BRANCH" \
+            --author "app/dependabot" \
+            --json number,url,title,headRefOid \
+            --jq '.[0] // empty')"
+
+          if [ -z "$PR_JSON" ]; then
+            echo "No open Dependabot PR found for branch $HEAD_BRANCH; skipping."
+            echo "should_merge=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          PR_URL="$(jq -r '.url' <<< "$PR_JSON")"
+          PR_TITLE="$(jq -r '.title' <<< "$PR_JSON")"
+          PR_HEAD_SHA="$(jq -r '.headRefOid' <<< "$PR_JSON")"
+
+          if [ "$PR_HEAD_SHA" != "$HEAD_SHA" ]; then
+            echo "PR head SHA ($PR_HEAD_SHA) no longer matches tested SHA ($HEAD_SHA); skipping."
+            echo "should_merge=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Found PR: $PR_URL"
+          echo "Title: $PR_TITLE"
+
+          SEMVER_RE='from[[:space:]]+v?([0-9]+)(\.[0-9]+)*(-[^[:space:]]+)?[[:space:]]+to[[:space:]]+v?([0-9]+)(\.[0-9]+)*(-[^[:space:]]+)?([[:space:]]|$)'
+          if [[ "$PR_TITLE" =~ $SEMVER_RE ]]; then
+            OLD_MAJOR="${BASH_REMATCH[1]}"
+            NEW_MAJOR="${BASH_REMATCH[4]}"
+            echo "Detected version bump: major $OLD_MAJOR -> $NEW_MAJOR"
+            if [ "$OLD_MAJOR" = "$NEW_MAJOR" ]; then
+              echo "should_merge=true" >> "$GITHUB_OUTPUT"
+              echo "url=$PR_URL" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "Major version update ($OLD_MAJOR -> $NEW_MAJOR); leaving open for manual review."
+          else
+            echo "Could not confirm patch/minor semver bump from title; leaving open for manual review."
+          fi
+
+          echo "should_merge=false" >> "$GITHUB_OUTPUT"
+
+      - name: Approve pull request
+        if: steps.pr.outputs.should_merge == 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ steps.pr.outputs.url }}
+        run: gh pr review --approve "$PR_URL"
+
+      - name: Squash-merge pull request
+        if: steps.pr.outputs.should_merge == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ steps.pr.outputs.url }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          gh pr merge --squash --match-head-commit "$HEAD_SHA" "$PR_URL" || \
+            gh pr merge --auto --squash --match-head-commit "$HEAD_SHA" "$PR_URL"
