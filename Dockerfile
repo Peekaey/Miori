@@ -5,7 +5,7 @@ USER $APP_UID
 WORKDIR /app
 EXPOSE 5001
 
-FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:9.0 AS publish
+FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:11.0 AS publish
 ARG BUILD_CONFIGURATION=Release
 ARG TARGETARCH
 WORKDIR /src
